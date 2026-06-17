@@ -1,7 +1,7 @@
 import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, make_tester_present_msg
-from opendbc.car.lateral import apply_center_deadzone, apply_driver_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_std_steer_angle_limits, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
 from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
@@ -16,10 +16,11 @@ ANGLE_ENGAGE_MAX_STEER_RATE = 5.0      # deg/s
 ANGLE_ENGAGE_RATE_SETTLE_FRAMES = 30   # 0.3 s at 100 Hz
 ANGLE_ENGAGE_MAX_ANGLE_DELTA = 3.0     # deg
 
-# Below ~5 mph the EPS oscillates and can fault on small commands; apply deadzone + slew limit
+# Below ~5 mph apply a slew limit so small commands don't oscillate the EPS
 LOW_SPEED_ANGLE_HOLD_SPEED = 2.24  # m/s (5 mph)
 LOW_SPEED_MIN_ANGLE_DELTA = 0.3    # deg/cmd at standstill
 LOW_SPEED_MAX_ANGLE_DELTA = 3.0    # deg/cmd at threshold
+LOW_SPEED_FILTER_ALPHA = 0.2       # EMA weight on new sample; lower = more smoothing
 
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
@@ -29,6 +30,7 @@ class CarController(CarControllerBase):
     self.lat_active_prev = False
     self.lkas_request_last = False
     self.last_high_steer_rate_frame = -ANGLE_ENGAGE_RATE_SETTLE_FRAMES
+    self.filtered_angle_cmd = None
 
     self.cruise_button_prev = 0
     self.steer_rate_counter = 0
@@ -59,13 +61,18 @@ class CarController(CarControllerBase):
       apply_angle = CS.out.steeringAngleDeg
 
     if lkas_request and CS.out.vEgoRaw < LOW_SPEED_ANGLE_HOLD_SPEED:
-      deadzone = np.interp(CS.out.vEgoRaw, [0., LOW_SPEED_ANGLE_HOLD_SPEED], [6.0, 3.0])
-      apply_angle = self.apply_angle_last + apply_center_deadzone(apply_angle - self.apply_angle_last, deadzone)
+      if self.filtered_angle_cmd is None:
+        self.filtered_angle_cmd = apply_angle
+      else:
+        self.filtered_angle_cmd += LOW_SPEED_FILTER_ALPHA * (apply_angle - self.filtered_angle_cmd)
+      apply_angle = self.filtered_angle_cmd
 
       low_speed_delta = float(np.interp(CS.out.vEgoRaw, [0., LOW_SPEED_ANGLE_HOLD_SPEED],
                                         [LOW_SPEED_MIN_ANGLE_DELTA, LOW_SPEED_MAX_ANGLE_DELTA]))
       apply_angle = float(np.clip(apply_angle, self.apply_angle_last - low_speed_delta,
                                   self.apply_angle_last + low_speed_delta))
+    else:
+      self.filtered_angle_cmd = None
 
     apply_steer = apply_std_steer_angle_limits(apply_angle, self.apply_angle_last, CS.out.vEgoRaw,
                                                CS.out.steeringAngleDeg, lkas_request, self.p.ANGLE_LIMITS)
